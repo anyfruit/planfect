@@ -128,6 +128,16 @@ extension SupabaseManager {
     /// grant, the network dropped), the turn is still running server-side and `collectTurn` picks
     /// up its real result later.
     func planStreaming(_ request: PlanRequest, onEvent: @escaping (PlanStreamEvent) -> Void) async throws -> PlanResponse {
+        #if DEBUG
+        // Test hook (SIMCTL_CHILD_PLANFECT_FORCE_PLAN_STATUS=500): fail the turn the way the SERVER
+        // fails it, so the chat's "did the server take this turn?" branches can be exercised without
+        // a broken backend. This path shipped wrong twice because it was unreachable in testing.
+        if let forced = ProcessInfo.processInfo.environment["PLANFECT_FORCE_PLAN_STATUS"],
+           let status = Int(forced) {
+            throw NSError(domain: "Planfect.Plan", code: status,
+                          userInfo: [NSLocalizedDescriptionKey: Self.plannerMessage(status)])
+        }
+        #endif
         var request = request
         request.device_timezone = TimeZone.current.identifier
         request.stream = true

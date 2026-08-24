@@ -32,8 +32,11 @@ final class ChatViewModel: ObservableObject {
     @Published var streamingText = ""
     @Published var streamingStatus = String(localized: "Planning…")
     /// A turn we sent but never saw finish (backgrounded, killed, network dropped). The server
-    /// keeps running it and saves the result, so we collect it by id when we're back.
+    /// keeps running it and saves the result, so we collect it by id when we're back. The send
+    /// time rides along so a turn from a previous session — long past any runtime we've measured —
+    /// isn't chased with the same patience as one that may still be mid-flight.
     private static let pendingTurnKey = "planfect.pendingTurn"
+    private static let pendingTurnAtKey = "planfect.pendingTurnAt"
     private var collecting = false
     @Published var showPaywall = false
     /// The id of the one question card the user can still answer. Cleared the moment they move on
@@ -204,7 +207,7 @@ final class ChatViewModel: ObservableObject {
         // still finishes and saves it under this id, and we collect it on the next foreground.
         let turnId = UUID().uuidString.lowercased()
         req.turn_id = turnId
-        UserDefaults.standard.set(turnId, forKey: Self.pendingTurnKey)
+        markPendingTurn(turnId)
         do {
             let resp = try await supa.planStreaming(req) { [weak self] event in
                 guard let self else { return }
@@ -214,20 +217,27 @@ final class ChatViewModel: ObservableObject {
                 case .result: break
                 }
             }
-            UserDefaults.standard.removeObject(forKey: Self.pendingTurnKey)
+            clearPendingTurn()
             streamingText = ""
             await apply(resp)
         } catch {
             streamingText = ""
-            if (error as? URLError)?.code == .notConnectedToInternet {
+            switch Self.classify(error) {
+            case .neverSent:
                 // Never left the device — nothing is running server-side, so drop the pending turn
                 // and offer a plain Retry.
-                UserDefaults.standard.removeObject(forKey: Self.pendingTurnKey)
+                clearPendingTurn()
                 items.append(.error(String(localized: "No internet connection — check your network and tap Retry.")))
-            } else {
-                // The request DID leave: the turn is still running on the server and its result is
-                // being saved under our turn id. Don't ask the user to resend (that would plan it
-                // twice) — say it's still coming and collect it when we're back.
+            case .serverFailed(let message):
+                // The server ANSWERED, and the answer was a failure (HTTP 4xx/5xx, or the planner
+                // threw mid-stream). That turn is over: it is never written to plan_turns, so
+                // waiting to collect it would wait forever. Report it and offer Retry.
+                clearPendingTurn()
+                items.append(.error(message))
+            case .connectionLost:
+                // The request DID leave and the server never said otherwise: the turn is still
+                // running and its result is being saved under our turn id. Don't ask the user to
+                // resend (that would plan it twice) — say it's still coming and collect it later.
                 items.append(.assistant(String(localized: "Still working on this one — I'll drop the answer in as soon as I'm back.")))
                 sending = false           // the turn is no longer OURS to watch; let the collector take it
                 await collectPendingTurn()
@@ -235,6 +245,53 @@ final class ChatViewModel: ObservableObject {
         }
         persist()
         sending = false
+    }
+
+    // MARK: - Failed turn: did the server ever take it?
+
+    /// What a thrown turn means for the SERVER — which decides whether there is anything to collect.
+    private enum TurnFailure {
+        case neverSent                  // never left the device: retry is safe and cannot duplicate
+        case serverFailed(String)       // the server answered with a failure: this turn is over
+        case connectionLost             // it left, the server never failed it: still running, collect later
+    }
+
+    /// Classify a thrown turn. The distinction that matters is NOT "was there an error" but "is a
+    /// turn still running server-side under our id" — telling the user their answer is coming when
+    /// the server already failed the turn leaves them waiting for a reply that will never be saved.
+    private static func classify(_ error: Error) -> TurnFailure {
+        // A failure the server itself reported: a non-2xx status, or an SSE `error` frame (the
+        // planner threw mid-turn). Either way the turn never reaches the code that persists it.
+        let ns = error as NSError
+        if ns.domain == "Planfect.Plan" {
+            return .serverFailed(ns.localizedDescription)
+        }
+        if let code = (error as? URLError)?.code {
+            switch code {
+            // The connection was never established, so no request was processed — safe to retry.
+            case .notConnectedToInternet, .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed:
+                return .neverSent
+            default:
+                break
+            }
+        }
+        // networkConnectionLost, timedOut, cancelled, a stream that ended without a result — the
+        // request went out and the server never told us it failed.
+        return .connectionLost
+    }
+
+    // MARK: - Pending turn bookkeeping
+
+    private func markPendingTurn(_ id: String) {
+        UserDefaults.standard.set(id, forKey: Self.pendingTurnKey)
+        UserDefaults.standard.set(Date(), forKey: Self.pendingTurnAtKey)
+    }
+
+    /// Forget the pending turn. Every path that stops waiting for a turn MUST call this — a turn id
+    /// left behind is chased again on every single foreground, forever.
+    private func clearPendingTurn() {
+        UserDefaults.standard.removeObject(forKey: Self.pendingTurnKey)
+        UserDefaults.standard.removeObject(forKey: Self.pendingTurnAtKey)
     }
 
     /// Render a finished turn — used both for a stream we watched to the end and for one we
@@ -277,15 +334,28 @@ final class ChatViewModel: ObservableObject {
         collecting = true
         defer { collecting = false }
         // Backing-off attempts covering ~60s: measured turns run 8s at the median and 27s at the
-        // longest, and the user can come back while one is still mid-flight.
-        for delay in [0.0, 1.0, 2.0, 3.0, 5.0, 8.0, 10.0, 12.0, 15.0] {
+        // longest, and the user can come back while one is still mid-flight. A turn sent more than
+        // two minutes ago is far past any of that — if the result isn't there now it isn't coming,
+        // so a couple of quick tries (enough to cover a flaky reconnect) is the whole budget.
+        let sentAt = UserDefaults.standard.object(forKey: Self.pendingTurnAtKey) as? Date
+        let longGone = sentAt.map { Date().timeIntervalSince($0) > 120 } ?? false
+        let delays: [Double] = longGone ? [0.0, 2.0, 4.0] : [0.0, 1.0, 2.0, 3.0, 5.0, 8.0, 10.0, 12.0, 15.0]
+        for delay in delays {
             if delay > 0 { try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000)) }
             guard let resp = try? await supa.collectTurn(turnId) else { continue }
-            UserDefaults.standard.removeObject(forKey: Self.pendingTurnKey)
+            clearPendingTurn()
             await apply(resp)
             persist()
             return
         }
+        // Out of patience. Drop the id — keeping it makes every later foreground re-run this whole
+        // loop against a turn that will never land. The schedule itself may well have been written
+        // (the tools write as they run; only the REPLY is lost), so don't offer a one-tap Retry
+        // that would plan it a second time — point at Schedule and let the user resend if it's
+        // genuinely missing.
+        clearPendingTurn()
+        items.append(.assistant(String(localized: "I couldn't get that one back. It may still have landed — check Schedule; if it didn't, long-press your message to resend.")))
+        persist()
     }
 
     /// Human wording for the tool the turn just started — this is where the seconds actually go.

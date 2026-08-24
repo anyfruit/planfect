@@ -207,6 +207,39 @@ reflect the current state.
 
 ## Recent updates
 
+_2026-08-24_
+
+- **The planner now recalls how you actually schedule a task, instead of asking.** A repeat plan
+  ("明天投简历") was met with "几点方便？上午还是下午？" even for something the user had put on the
+  calendar three Thursdays running — the model only ever saw **category-level** habits
+  (`work: usually ~09:30`), never per-task ones. Turns now rank the user's past task blocks against
+  what they just said and hand the planner one aggregate line —
+  `"投简历": 3×, usually Thu, ~14:00, ~45min, 3/3 done` — which it uses as `start_local` instead of
+  asking. Retrieval is **local to rows already fetched** for habit mining, so it costs no query, no
+  embedding call and nothing off the latency budget (turns run 8s at p50). Matching is
+  character-bigram Dice plus containment, so a short title lands inside a longer sentence in either
+  script ("明天投简历" ⊇ "投简历", "gym"). Only aggregates reach the prompt — no ids, no past dates,
+  which is what keeps a recalled plan from being mistaken for one still on the calendar. Reschedules
+  are now recorded too (`time_blocks.moved_count`, via a trigger so the planner, the app and the
+  satellite commute blocks all count the same way) — previously unknowable, since `updated_at`
+  moves when a task is merely ticked done. **Measured on the live model (kimi-k2.6-nothink): 28/28**,
+  up from 26 scenarios, with the 26 existing ones unchanged; the first attempt scored 27/28 because
+  the model read the recall line but left `start_local` empty, dropping the task in the day's first
+  free slot — the rule now names the mechanism, not just the intent.
+- **1.0.5 — a failed turn no longer poses as a pending one.** After 1.0.4 only
+  `URLError.notConnectedToInternet` counted as "never sent"; **every other** failure — including an
+  HTTP 401/500 and a planner error mid-stream — took the "still running server-side" path. Those
+  turns are never written to `plan_turns`, so the app promised an answer that could not arrive, and
+  because the pending id was cleared only on success, it was then **chased on every foreground
+  forever** (9 requests over ~56s, each time). Failures are now classified by what they mean for the
+  *server*: never-sent → Retry; server-failed → the real error, with Retry; connection-lost → the
+  existing collect-later path. The collector also gives up honestly, clearing the id and pointing at
+  Schedule rather than offering a one-tap retry that would plan the same thing twice. Verified in the
+  simulator against a forced 500 and 401 (a new DEBUG-only launch hook, `PLANFECT_FORCE_PLAN_STATUS`
+  — this path shipped wrong twice because nothing could reach it in testing) and by confirming no
+  `pendingTurn` key survives either failure. Also: the "connection dropped" string from before 1.0.4
+  is gone from the translations, and the 401 message is finally translated.
+
 _2026-08-14_
 
 - **1.0.4 — "connection dropped" fixed at the root, and replies that survive anything.**

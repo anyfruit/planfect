@@ -78,6 +78,9 @@ function demoContext(tz: string): PlanContext {
     isPro: true,
     closeFriends: [],
     regularFriends: [],
+    // The public demo is account-less: there is no history to recall from.
+    pastBlocks: [],
+    recalled: 'none',
   };
 }
 

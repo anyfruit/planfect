@@ -300,4 +300,7 @@
 
 /* Audit fixes (2026-07-18) */
 "No internet connection — check your network and tap Retry." = "没有网络连接 — 请检查网络后点「重试」。";
-"Sent — but the connection dropped when you switched away. I've refreshed; check Schedule to see if it landed, or resend." = "已发送 — 但你切走时连接断开了。我已刷新;去「日程」看看是否已排上,或重新发送。";
+
+/* Turn recovery (1.0.5) */
+"I couldn't get that one back. It may still have landed — check Schedule; if it didn't, long-press your message to resend." = "这条我没能收回结果。它可能已经排上了 — 去「日程」看一眼；如果没有，长按你那条消息重新发送。";
+"Your session expired — please sign in again." = "登录已过期 — 请重新登录。";

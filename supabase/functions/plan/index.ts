@@ -11,6 +11,7 @@ import { createPlanner } from '../../../server/llm/providers.ts';
 import { PLANNER_TOOLS } from '../../../server/llm/tools.ts';
 import { type LLMMessage, type LLMProvider } from '../../../server/llm/types.ts';
 import { buildHandlers, loadContext, buildSystemPrompt, SupabaseUsageSink, getPlannerConfig } from './handlers.ts';
+import { recallSimilarPlans, formatRecall, recallQuery } from '../../../server/memory/recall.ts';
 
 declare const Deno: { env: { get(k: string): string | undefined }; serve(h: (r: Request) => Promise<Response>): void };
 
@@ -119,6 +120,11 @@ Deno.serve(async (req: Request): Promise<Response> => {
       };
       stampedLatest = true;
     }
+
+    // Per-task recall: rank the past blocks loaded above against what the user just said, so the
+    // planner can place a repeat task at the time this user actually uses instead of asking. Runs
+    // on rows already in memory — no query, no embedding call, nothing added to the latency budget.
+    ctx.recalled = formatRecall(recallSimilarPlans(recallQuery(messages), ctx.pastBlocks, ctx.timezone));
 
     // Freemium gate (dormant unless BILLING_ENFORCED=1): free users get a monthly AI-usage budget;
     // over it, return an upsell instead of spending more on the model. Pro = unlimited.

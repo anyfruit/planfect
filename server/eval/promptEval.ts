@@ -15,6 +15,7 @@ import { createPlanner } from '../llm/providers.ts';
 import { PLANNER_TOOLS } from '../llm/tools.ts';
 import { type LLMMessage, type LLMProvider } from '../llm/types.ts';
 import { buildHandlers, buildSystemPrompt, type PlanContext } from '../../supabase/functions/plan/handlers.ts';
+import { recallSimilarPlans, formatRecall, type PastBlock } from '../memory/recall.ts';
 
 declare const Deno: { env: { get(k: string): string | undefined }; exit(c?: number): never };
 
@@ -34,6 +35,7 @@ function demoContext(): PlanContext {
     locations: [], timezone: TZ, blocks: [], homeLocationId: undefined, workLocationId: undefined,
     preferredModes: ['transit', 'walking', 'driving'], preferences: [], observedHabits: 'none yet',
     calendarBusy: [], recurring: [], isPro: true, closeFriends: [], regularFriends: [],
+    pastBlocks: [], recalled: 'none',   // per-scenario; set in the run loop below
   };
 }
 
@@ -57,7 +59,32 @@ function parts(iso: string | null | undefined): { date: string; hour: number; mi
 const items = (r: PlannerResult) => (r.type === 'scheduled' ? r.receipt.items : []);
 const hoursOf = (r: PlannerResult) => items(r).map((i) => parts(i.start)?.hour).filter((h): h is number => h != null);
 
-interface Scenario { name: string; text: string; note: string; check: (r: PlannerResult) => string[] }
+interface Scenario {
+  name: string;
+  text: string;
+  note: string;
+  check: (r: PlannerResult) => string[];
+  /** Past task blocks this scenario's user has on record — drives SIMILAR PAST PLANS recall. */
+  past?: PastBlock[];
+}
+
+/** A past block at a local NY wall-clock time (EDT = UTC-4 in June). */
+function pastBlock(title: string, isoLocal: string, durMin: number, status = 'done'): PastBlock {
+  const start = new Date(`${isoLocal}:00-04:00`);
+  return {
+    title, status,
+    start_at: start.toISOString(),
+    end_at: new Date(start.getTime() + durMin * 60_000).toISOString(),
+  };
+}
+
+// Three Thursdays of the same task, all at 14:00 for 45 minutes — the shape that should let the
+// planner place a repeat WITHOUT asking "几点方便？".
+const JOB_HUNT_HISTORY: PastBlock[] = [
+  pastBlock('投简历', '2026-06-04T14:00', 45),
+  pastBlock('投简历', '2026-06-11T14:00', 45),
+  pastBlock('投简历', '2026-06-18T14:00', 45),
+];
 
 const SCENARIOS: Scenario[] = [
   {
@@ -341,6 +368,30 @@ const SCENARIOS: Scenario[] = [
       return f;
     },
   },
+  {
+    name: 'recall-repeat-task', text: '明天投简历', past: JOB_HUNT_HISTORY,
+    note: 'done 3× at 14:00 → schedule tomorrow at ~14:00; do NOT ask what time',
+    check: (r) => {
+      if (r.type !== 'scheduled') return [`expected scheduled, got ${r.type}`];
+      const p = parts(items(r)[0]?.start); const f: string[] = [];
+      if (!p) return ['no start time'];
+      if (p.date !== TOMORROW) f.push(`date ${p.date}≠${TOMORROW}`);
+      if (p.hour !== 14) f.push(`hour ${p.hour}≠14 (history says 14:00)`);
+      return f;
+    },
+  },
+  {
+    name: 'recall-yields-to-user', text: '明天上午投简历', past: JOB_HUNT_HISTORY,
+    note: 'history says 14:00 but the user said 上午 — the stated day-part wins',
+    check: (r) => {
+      if (r.type !== 'scheduled') return [`expected scheduled, got ${r.type}`];
+      const p = parts(items(r)[0]?.start); const f: string[] = [];
+      if (!p) return ['no start time'];
+      if (p.date !== TOMORROW) f.push(`date ${p.date}≠${TOMORROW}`);
+      if (p.hour >= 12) f.push(`hour ${p.hour} is not 上午`);
+      return f;
+    },
+  },
 ];
 
 // ---- run ----
@@ -352,7 +403,6 @@ if (!apiKey) { console.error(`Missing ${KEYENV[PROVIDER]} for provider ${PROVIDE
 
 const supabase = createClient(Deno.env.get('SUPABASE_URL') ?? 'http://localhost', Deno.env.get('SUPABASE_ANON_KEY') ?? 'anon', { auth: { persistSession: false } });
 const ctx = demoContext();
-const system = buildSystemPrompt(ctx, NOW);
 const llm = createPlanner(PROVIDER, { apiKey });
 const handlers = buildHandlers(supabase, 'eval', ctx, undefined, undefined, undefined, false, true);
 
@@ -366,6 +416,11 @@ for (const s of scenarios) {
   let r: PlannerResult | null = null;
   let failures: string[];
   try {
+    // Recall is per-turn, so the prompt is rebuilt per scenario. `handlers` closes over this same
+    // ctx object, so mutating it here is what the real request path does too.
+    ctx.pastBlocks = s.past ?? [];
+    ctx.recalled = formatRecall(recallSimilarPlans(s.text, ctx.pastBlocks, TZ));
+    const system = buildSystemPrompt(ctx, NOW);
     r = await runPlanner(messageFor(s.text), { llm, model: MODEL, system, tools: PLANNER_TOOLS, handlers, context: { userId: 'eval' }, maxSteps: 8 });
     failures = s.check(r);
   } catch (e) { failures = [`threw: ${(e as Error).message}`]; }

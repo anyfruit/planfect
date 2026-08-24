@@ -19,6 +19,7 @@ import {
   type CalendarDate,
 } from '../../../server/scheduling/routines.ts';
 import { type Interval } from '../../../server/scheduling/freeSlots.ts';
+import { type PastBlock } from '../../../server/memory/recall.ts';
 import { type RoutineKind } from '../../../server/types.ts';
 import {
   TOOL_GET_SCHEDULE,
@@ -42,6 +43,10 @@ export interface PlanContext {
   preferredModes: string[];   // ordered: e.g. ['transit','walking','driving']
   preferences: { id: string; text: string }[];   // learned, durable preferences (habit memory)
   observedHabits: string;     // patterns mined from the user's past schedule (soft hints)
+  // Past task blocks (same rows observedHabits is mined from), kept so the turn can rank them
+  // against what the user just said — see server/memory/recall.ts.
+  pastBlocks: PastBlock[];
+  recalled: string;           // this turn's recall line; set per-request, 'none' when nothing matched
   calendarBusy: { start: number; end: number; title: string }[];   // real device-calendar events (from the request)
   recurring: RecurringRow[];  // active recurring tasks/habits
   isPro: boolean;             // active Planfect Pro subscription (gates paid features when billing is on)
@@ -78,7 +83,9 @@ export async function loadContext(supabase: SupabaseClient, userId: string, admi
     supabase.from('locations').select('id,name,address,lat,lng,place_id').eq('user_id', userId),
     supabase.from('profiles').select('timezone,home_location_id,work_location_id,preferred_modes,is_pro').eq('id', userId).single(),
     supabase.from('preferences').select('id,text').eq('user_id', userId).order('created_at'),
-    supabase.from('time_blocks').select('category,start_at,end_at').eq('user_id', userId)
+    // Title/status/moved_count ride along for per-task recall; the row set is unchanged, so this
+    // stays one query and adds no round trip.
+    supabase.from('time_blocks').select('title,category,start_at,end_at,status,moved_count').eq('user_id', userId)
       .eq('kind', 'task').lt('start_at', nowIso).gte('start_at', pastIso).order('start_at').limit(500),
     supabase.from('recurring_tasks').select('*').eq('user_id', userId).eq('active', true),
     // Friend edges don't depend on anything above — fetch them in the same round-trip. Reading a
@@ -130,6 +137,8 @@ export async function loadContext(supabase: SupabaseClient, userId: string, admi
     preferredModes: (profile.data?.preferred_modes as string[] | undefined) ?? ['transit', 'walking', 'driving'],
     preferences: (prefs.data ?? []) as { id: string; text: string }[],
     observedHabits: summarizeHabits((past.data ?? []) as HabitRow[], timezone),
+    pastBlocks: (past.data ?? []) as PastBlock[],
+    recalled: 'none',   // filled in per-request by the caller, which knows what the user just said
     calendarBusy: [],   // populated from the request body in index.ts
     recurring: recurringRows,
     isPro: profile.data?.is_pro ?? false,
@@ -321,11 +330,18 @@ export function buildSystemPrompt(ctx: PlanContext, now: Date = new Date()): str
     'Stop/change via set_recurring delete by [recurring:id]. It auto-fills coming weeks; confirm briefly.',
     'LEARN: when the user states a lasting preference or repeats the same correction, call',
     'remember_preference(add) with a short general statement (delete it if it stops holding) — no',
-    'permission-asking, no one-offs. Priority: explicit request > learned preference > routine /',
-    'observed habit > generic commonsense.',
+    'permission-asking, no one-offs. Priority: explicit request > learned preference > SIMILAR PAST',
+    'PLANS (the same task before) > routine / observed habit > generic commonsense.',
+    'RECALL — SIMILAR PAST PLANS below lists times this user ALREADY chose for this exact task. When',
+    'an entry matches what they just asked for, that time IS the answer: pass it as start_local and',
+    'its length as estimated_duration_min, and say so in one clause ("同以往 14:00"). Do NOT ask 几点,',
+    'and do NOT leave start_local empty for a recalled task — an empty start_local drops it in the',
+    'first free slot of the day, which is exactly the habit you were given. Weigh by the count shown',
+    '(one occurrence is a hint, five is a habit); a time or day-part the user states always wins.',
     'CRITICAL — for EVERY task: first think when that activity NATURALLY happens (what it involves,',
     'opening hours, social norms, energy) and prefer free time in THAT window — never just the next',
-    'open gap. Guide (generalize): errands/appointments/studying → daytime ~9-18; workout → ~7-9 or',
+    'open gap. (SIMILAR PAST PLANS beats this guide: when THIS user has a time for THIS task, use',
+    'theirs, not the generic window.) Guide (generalize): errands/appointments/studying → daytime ~9-18; workout → ~7-9 or',
     '~18-21; meals/coffee → real meal times (lunch ~12-13, dinner ~18-20); deep work → morning; calls →',
     'business hours; leisure/social → evenings/weekends. No natural time → sensible waking hours, and',
     'keep choices coherent (no dinner at 3pm, no gym at noon on a workday) — coherence guides only',
@@ -485,6 +501,9 @@ export function buildSystemPrompt(ctx: PlanContext, now: Date = new Date()): str
     `OTHER FRIENDS — accepted, but they have NOT made you close, so you canNOT add to their calendar yet: ${ctx.regularFriends.length ? ctx.regularFriends.map((f) => `@${f.username} (${f.name})`).join(', ') : 'none'}`,
     `LEARNED PREFERENCES — apply these every time; they reflect how THIS user likes things and override generic defaults: ${ctx.preferences.length ? ctx.preferences.map((p) => `- ${p.text} [pref:${p.id}]`).join(' ') : 'none yet'}`,
     `OBSERVED HABITS from their past schedule (soft hints, weaker than a stated preference or routine; use only when it fits): ${ctx.observedHabits}`,
+    // Retrieved per turn against what the user just said (server/memory/recall.ts). Aggregates only —
+    // no ids and no past dates, so nothing here can be mistaken for a plan that is still on the calendar.
+    `SIMILAR PAST PLANS — how THIS user has actually scheduled this same task before (typical weekday/time/length, how many stuck, how many they had to move). Use it to place the task instead of asking: ${ctx.recalled}`,
     `Recurring tasks already set up (reference by id to change/stop): ${formatRecurring(ctx.recurring)}`,
     `Already on the user's calendar (their CURRENT plans — never say a day is empty if any fall on it): ${formatBlocks(ctx.blocks, ctx.timezone)}`,
     `The user's REAL device calendar (hard commitments — schedule AROUND these, never overlap them): ${formatCalBusy(ctx.calendarBusy, ctx.timezone)}`,
