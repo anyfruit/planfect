@@ -207,6 +207,19 @@ reflect the current state.
 
 ## Recent updates
 
+_2026-08-31_
+
+- **The backend can no longer go to sleep under the shipped app.** Supabase pauses a free-tier
+  project after 7 days without activity — and with 1.0.5 in the store, a pause would take the
+  planner, the widget and the live demo down with it, silently, on a timer nobody watches. The
+  support site on Railway is already up 24 hours a day (it *is* the App Store support URL), so it
+  now carries the cheapest thing that counts as activity: one RLS-guarded `select id from tasks
+  limit 1` every 6 hours, well inside the window even if several pings in a row fail. It uses the
+  anon key, which is public by design and, with no signed-in user, matches no rows — the ping reads
+  nobody's data. `GET /keepalive` reports the last result (`{everyHours, last:{at, ok, status}}`),
+  so "is the backend awake?" is one curl instead of a dashboard login. Set
+  `KEEPALIVE_INTERVAL_HOURS=0` to switch it off — on Supabase Pro there is nothing to keep alive.
+
 _2026-08-24_
 
 - **The planner now recalls how you actually schedule a task, instead of asking.** A repeat plan
