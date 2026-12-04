@@ -67,6 +67,22 @@ for loc in locs:
         {"data": {"type": "appStoreVersionLocalizations", "id": loc["id"], "attributes": {"whatsNew": text}}})
     print("whatsNew set:", lc)
 
+# 3b. Age-rating questions Apple added late 2026. The live appInfo is locked, so they can only be
+#     answered on the editable appInfo a new version opens. Fills ONLY unanswered ones — never
+#     overwrites an answer given in the ASC web UI. Planfect: no location sharing, dating or social feed.
+AGE_RATING_ANSWERS = {"sharedLocation": False, "datingAndRelationships": False, "socialMedia": False}
+infos = api("GET", f"/v1/apps/{APP_ID}/appInfos?limit=5")["data"]
+editable = [i for i in infos if i["attributes"].get("state") != "READY_FOR_DISTRIBUTION"]
+if not editable:
+    print("age rating: no editable appInfo found — answer the new questions in the ASC web UI")
+for info in editable:
+    decl = api("GET", f"/v1/appInfos/{info['id']}/ageRatingDeclaration")["data"]
+    todo = {k: v for k, v in AGE_RATING_ANSWERS.items() if decl["attributes"].get(k, "absent") is None}
+    if todo:
+        api("PATCH", f"/v1/ageRatingDeclarations/{decl['id']}",
+            {"data": {"type": "ageRatingDeclarations", "id": decl["id"], "attributes": todo}})
+    print("age rating answered:", todo or "nothing unanswered")
+
 # 4. Attach the build.
 api("PATCH", f"/v1/appStoreVersions/{VER_ID}/relationships/build",
     {"data": {"type": "builds", "id": build["id"]}})

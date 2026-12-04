@@ -52,3 +52,9 @@ Gotchas hit the first time (already baked into the steps above):
 - **Old "iOS Team Store Provisioning Profile" lacks push / the new cert** → regenerate with
   `make_profiles.py` (step 2); profiles auto-include the bundle ids' capabilities.
 - The app id on ASC is `6781118366`; team `9K59GFVLS5`.
+- **Every API call → 403 `FORBIDDEN.REQUIRED_AGREEMENTS_MISSING_OR_EXPIRED`** → Apple updated the
+  Program License Agreement; the account holder must accept it on the web. Endpoints come back
+  one by one over a few minutes after accepting.
+- **Age-rating answers can't be changed on the live app** (409 `STATE_ERROR`: the live appInfo is
+  locked). `submit_version.py` answers the late-2026 questions (location sharing, dating, social
+  media → No) on the editable appInfo a new version opens — only the ones still unanswered.

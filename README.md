@@ -207,6 +207,17 @@ reflect the current state.
 
 ## Recent updates
 
+_2026-12-04_
+
+- **The next release answers Apple's new age-rating questions by itself.** App Store Connect added
+  questions on location sharing, dating and social media; unanswered, they can hold up a
+  submission, and the live version's age rating is locked so they can't be filled in today.
+  `submit_version.py` now answers them (all "No" — Planfect shares no location, has no dating and no
+  social feed) on the new version it creates, and leaves alone anything already answered in the web
+  UI. Also checked while the ASC API was back: the app is on sale in mainland China, Hong Kong and
+  the US only — so Apple's China AIGC filing deadline (2027-01-31) applies, and EU trader status
+  does not yet.
+
 _2026-08-31_
 
 - **The backend can no longer go to sleep under the shipped app.** Supabase pauses a free-tier
